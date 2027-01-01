@@ -471,6 +471,9 @@ section{scroll-margin-top:84px}
   .stage-nav a b{width:20px;height:20px;font-size:12px}
 }
 @media(max-width:640px){.stage-nav{position:static}}
+.play-round.playing .eq,.q-play.playing .eq{display:none}
+.word.playing{border-color:var(--blue);background:var(--surface2)}
+.tile.playing{border-color:var(--red);box-shadow:0 0 0 2px color-mix(in srgb,var(--red) 35%,transparent)}
 
 </style>
 </head>
@@ -511,7 +514,6 @@ section{scroll-margin-top:84px}
         <div><b>40</b><span>Hangul harfi</span></div>
         <div><b>5</b><span>öğrenme aşaması</span></div>
       </div>
-    </div>
     </div>
     <div class="daily" aria-live="polite">
       <div class="d-top">
@@ -1147,21 +1149,164 @@ var PATTERNS=[
 ];
 function audioSrc(i){return "assets/audio/p"+(i+1<10?"0":"")+(i+1)+".mp3";}
 
-/* ---- audio: tek seferde tek kayıt ---- */
-var player=new Audio(); var playingBtn=null, playingIdx=-1;
-function clearPlaying(){if(playingBtn)playingBtn.classList.remove("playing");playingBtn=null;playingIdx=-1;}
-player.addEventListener("ended",clearPlaying);
-player.addEventListener("error",clearPlaying);
+/* ---- audio: tek seferde tek kayıt; kayıt yüklenemezse cihazın Korece sesi devreye girer ---- */
+var player=new Audio(); player.preload="auto";
+var playingBtn=null, playingKey=null, playGen=0, fallbackGen=-1;
+var currentRate=1, currentText="", currentSrc="";
+var shadowQueue=[], shadowRate=1, ttsSpeaking=false, currentUtterance=null, loadWatchdog=null;
 var slowMode=false;
-function playPhrase(i,btn,forceRate){
-  if(playingIdx===i && !player.paused){player.pause();clearPlaying();return;}
-  if(playingBtn)playingBtn.classList.remove("playing");
-  player.src=audioSrc(i);
-  player.playbackRate=forceRate||(slowMode?0.62:1);
-  player.play().catch(function(){toast("Ses çalınamadı, tekrar dene");});
-  playingBtn=btn; playingIdx=i;
-  if(btn)btn.classList.add("playing");
+function clearPlaying(){if(playingBtn)playingBtn.classList.remove("playing");playingBtn=null;playingKey=null;}
+function cancelTts(){
+  var wasBusy=!!(window.speechSynthesis&&(speechSynthesis.speaking||speechSynthesis.pending));
+  ttsSpeaking=false;
+  if(wasBusy)speechSynthesis.cancel();
+  return wasBusy;
 }
+function stopAllAudio(){
+  playGen++; clearTimeout(loadWatchdog); shadowQueue=[];
+  player.pause();
+  var wasBusy=cancelTts();
+  clearPlaying();
+  return wasBusy;
+}
+if(window.speechSynthesis){
+  speechSynthesis.getVoices();
+  if(speechSynthesis.addEventListener)speechSynthesis.addEventListener("voiceschanged",function(){speechSynthesis.getVoices();});
+}
+function koreanVoice(){
+  if(!window.speechSynthesis)return null;
+  var vs=speechSynthesis.getVoices();
+  for(var i=0;i<vs.length;i++){if(vs[i].lang&&vs[i].lang.toLowerCase().indexOf("ko")===0)return vs[i];}
+  return null;
+}
+function speakText(text,rate,onDone,delayFirst){
+  if(!window.speechSynthesis||!text)return false;
+  var wasBusy=speechSynthesis.speaking||speechSynthesis.pending;
+  if(wasBusy)speechSynthesis.cancel();
+  var u=new SpeechSynthesisUtterance(text);
+  u.lang="ko-KR"; u.rate=rate||0.85; u.pitch=1;
+  var v=koreanVoice(); if(v)u.voice=v;
+  currentUtterance=u; ttsSpeaking=true;
+  var done=false;
+  function finish(failed){
+    if(done)return; done=true; ttsSpeaking=false;
+    if(onDone)onDone(!!failed);
+  }
+  u.onend=function(){finish(false);};
+  u.onerror=function(e){finish(!(e&&(e.error==="interrupted"||e.error==="canceled")));};
+  function go(){
+    try{
+      speechSynthesis.speak(u);
+      if(speechSynthesis.resume)speechSynthesis.resume();
+    }catch(e){finish(true);}
+  }
+  /* iOS Safari: cancel() hemen ardından speak() sessizce yutulabiliyor, kısa ara ver */
+  if(wasBusy||delayFirst)setTimeout(go,70);else go();
+  return true;
+}
+function speakKo(text,rate){
+  var wasBusy=stopAllAudio();
+  if(!speakText(text,rate,null,wasBusy))toast("Bu cihazda sesli okuma yok");
+}
+/* kayıt dosyası -> Korece metin eşlemesi (yedek seslendirme için, ilk ihtiyaçta kurulur) */
+var audioTextMap=null;
+function buildAudioTextMap(){
+  audioTextMap={};
+  function put(src,text){if(src&&text&&!audioTextMap[src])audioTextMap[src]=text;}
+  function hasKo(s){return typeof s==="string"&&/[\uac00-\ud7a3]/.test(s);}
+  P.forEach(function(p,i){put(audioSrc(i),p[0]);});
+  function walk(x){
+    if(Array.isArray(x)){
+      if(x.length===11&&typeof x[9]==="string"&&x[9].slice(-4)===".mp3"){put(x[9],x[4]);put(x[10],x[6]);}
+      else if(x.length===10&&typeof x[8]==="string"&&x[8].slice(-4)===".mp3"&&hasKo(x[2])){put(x[8],x[2]);put(x[9],x[4]);}
+      else{
+        var src=null,text=null;
+        x.forEach(function(v){if(typeof v==="string"&&v.slice(-4)===".mp3")src=v;});
+        if(src){
+          if(hasKo(x[3])&&typeof x[5]==="string"&&x[5].slice(-4)===".mp3")text=x[3];
+          else{for(var i=0;i<x.length;i++){if(hasKo(x[i])){text=x[i];break;}}}
+          put(src,text);
+        }
+      }
+      x.forEach(walk);
+    }else if(x&&typeof x==="object"){
+      Object.keys(x).forEach(function(k){walk(x[k]);});
+    }
+  }
+  [typeof DIALOGUES!=="undefined"?DIALOGUES:null,
+   typeof GRAMMAR!=="undefined"?GRAMMAR:null,
+   typeof TENSES!=="undefined"?TENSES:null,
+   typeof FORMULAS!=="undefined"?FORMULAS:null,
+   typeof WORDS!=="undefined"?WORDS:null,
+   typeof CONS!=="undefined"?CONS:null,
+   typeof DOUBLE_CONS!=="undefined"?DOUBLE_CONS:null,
+   typeof VOWELS_DATA!=="undefined"?VOWELS_DATA:null,
+   typeof COMPLEX_VOWELS!=="undefined"?COMPLEX_VOWELS:null,
+   typeof READ_EXAMPLES!=="undefined"?READ_EXAMPLES:null,
+   typeof READ_WORDS!=="undefined"?READ_WORDS:null,
+   typeof QA_DATA!=="undefined"?QA_DATA:null,
+   typeof ALTERNATIVES!=="undefined"?ALTERNATIVES:null,
+   typeof ANSWERS_BY_Q!=="undefined"?ANSWERS_BY_Q:null
+  ].forEach(function(d){if(d)walk(d);});
+}
+function audioTextFor(src){
+  if(!audioTextMap)buildAudioTextMap();
+  return audioTextMap[src]||"";
+}
+function advanceShadow(){if(shadowQueue.length)setTimeout(playNextShadow,450);}
+function playNextShadow(){
+  if(!shadowQueue.length)return;
+  playAudio(shadowQueue.shift(),null,shadowRate,null,true);
+}
+function fallbackSpeak(gen){
+  if(gen!==playGen||!playingKey||fallbackGen===gen)return;
+  fallbackGen=gen;
+  clearTimeout(loadWatchdog);
+  player.pause();
+  var text=currentText||audioTextFor(currentSrc);
+  var started=speakText(text,currentRate<1?0.55:0.85,function(failed){
+    if(gen!==playGen)return;
+    clearPlaying();
+    if(failed)toast("Ses çalınamadı, tekrar dene");
+    advanceShadow();
+  });
+  if(!started){
+    clearPlaying();
+    toast("Ses çalınamadı, tekrar dene");
+    advanceShadow();
+  }
+}
+function playAudio(src,btn,forceRate,text,isShadow){
+  var rate=forceRate||(slowMode?0.62:1);
+  var key=src+"@"+rate;
+  if(playingKey===key){stopAllAudio();return;}
+  if(!isShadow)shadowQueue=[];
+  var gen=++playGen;
+  clearTimeout(loadWatchdog);
+  cancelTts();
+  if(playingBtn)playingBtn.classList.remove("playing");
+  playingBtn=btn||null; playingKey=key;
+  currentSrc=src; currentRate=rate; currentText=text||audioTextFor(src);
+  if(btn)btn.classList.add("playing");
+  player.src=src;
+  try{player.preservesPitch=true;player.webkitPreservesPitch=true;}catch(e){}
+  player.playbackRate=rate;
+  loadWatchdog=setTimeout(function(){
+    if(gen===playGen&&player.paused&&player.readyState<2)fallbackSpeak(gen);
+  },7000);
+  var pr=player.play();
+  if(pr&&pr.catch)pr.catch(function(err){
+    if(gen!==playGen)return;
+    if(err&&err.name==="AbortError")return;
+    fallbackSpeak(gen);
+  });
+}
+function playPhrase(i,btn,forceRate){playAudio(audioSrc(i),btn,forceRate,P[i][0]);}
+function playSrc(src,btn,forceRate){playAudio(src,btn,forceRate,null);}
+player.addEventListener("playing",function(){clearTimeout(loadWatchdog);player.playbackRate=currentRate;});
+player.addEventListener("loadedmetadata",function(){player.playbackRate=currentRate;});
+player.addEventListener("ended",function(){clearTimeout(loadWatchdog);clearPlaying();advanceShadow();});
+player.addEventListener("error",function(){if(playingKey&&!ttsSpeaking)fallbackSpeak(playGen);});
 
 /* ---- toast ---- */
 var toastTimer;
@@ -1176,7 +1321,7 @@ function renderDaily(){
   document.getElementById("dailyTr").textContent=p[2];
 }
 renderDaily();
-document.getElementById("dailyNext").addEventListener("click",function(){dailyIdx=(dailyIdx+1)%P.length;renderDaily();});
+document.getElementById("dailyNext").addEventListener("click",function(){stopAllAudio();dailyIdx=(dailyIdx+1)%P.length;renderDaily();});
 document.getElementById("dailyPlay").addEventListener("click",function(){playPhrase(dailyIdx,this,1);});
 document.getElementById("dailySlow").addEventListener("click",function(){playPhrase(dailyIdx,this,0.6);});
 
@@ -1202,15 +1347,16 @@ CATS.forEach(function(c){
   b.className="pill"+(c.id==="selam"?" active":"");
   b.style.setProperty("--c",c.color);
   b.setAttribute("role","tab");
+  b.setAttribute("aria-selected",c.id==="selam"?"true":"false");
   b.innerHTML='<span class="dot"></span>'+c.name;
   b.addEventListener("click",function(){
     activeCat=c.id;
-    pillsEl.querySelectorAll(".pill").forEach(function(x){x.classList.remove("active");});
-    b.classList.add("active"); renderGrid();
+    pillsEl.querySelectorAll(".pill").forEach(function(x){x.classList.remove("active");x.setAttribute("aria-selected","false");});
+    b.classList.add("active"); b.setAttribute("aria-selected","true"); renderGrid();
   });
   pillsEl.appendChild(b);
 });
-function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;");}
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function renderGrid(){
   var q=document.getElementById("search").value.trim().toLocaleLowerCase("tr-TR");
   var shown=0; gridEl.innerHTML="";
@@ -1309,12 +1455,14 @@ document.getElementById("flashIn").addEventListener("click",flip);
 document.getElementById("flashIn").addEventListener("keydown",function(e){if(e.key==="Enter"||e.key===" "){e.preventDefault();flip();}});
 document.getElementById("flashPlay").addEventListener("click",function(){if(deck.length)playPhrase(deck[0],this);});
 document.getElementById("flashKnow").addEventListener("click",function(){
+  stopAllAudio();
   if(!deck.length){deck=P.map(function(_,i){return i;}).sort(function(){return Math.random()-.5;});knownSet={};renderFlash();return;}
   knownSet[deck.shift()]=1;
   if(!deck.length)toast("Hepsini bildin, tebrikler Ayhan!");
   renderFlash();
 });
 document.getElementById("flashAgain").addEventListener("click",function(){
+  stopAllAudio();
   if(!deck.length)return;
   var cur=deck.shift();
   deck.splice(Math.min(3,deck.length),0,cur);
@@ -1331,7 +1479,10 @@ function newQuiz(){
   document.getElementById("quizKo").textContent=P[quizIdx][0];
   document.getElementById("quizNext").hidden=true;
   var opts=[quizIdx];
-  while(opts.length<4){var r=Math.floor(Math.random()*P.length);if(opts.indexOf(r)===-1)opts.push(r);}
+  while(opts.length<4){
+    var r=Math.floor(Math.random()*P.length);
+    if(opts.indexOf(r)===-1&&opts.every(function(o){return P[o][2]!==P[r][2];}))opts.push(r);
+  }
   opts.sort(function(){return Math.random()-.5;});
   var box=document.getElementById("quizOpts"); box.innerHTML="";
   var letters=["A","B","C","D"];
@@ -1356,31 +1507,11 @@ function newQuiz(){
   });
 }
 newQuiz();
-document.getElementById("quizNext").addEventListener("click",newQuiz);
+document.getElementById("quizNext").addEventListener("click",function(){stopAllAudio();newQuiz();});
 document.getElementById("quizPlay").addEventListener("click",function(){playPhrase(quizIdx,this);});
 
 
 /* ===== genişletme: dil bilgisi, zamanlar, kelimeler, soru-cevap, diyaloglar, hangul ===== */
-function playSrc(src,btn,forceRate){
-  if(playingIdx===src && !player.paused){player.pause();clearPlaying();return;}
-  if(playingBtn)playingBtn.classList.remove("playing");
-  if(window.speechSynthesis)speechSynthesis.cancel();
-  player.src=src;
-  player.playbackRate=forceRate||(slowMode?0.62:1);
-  player.play().catch(function(){toast("Ses çalınamadı, tekrar dene");});
-  playingBtn=btn; playingIdx=src;
-  if(btn)btn.classList.add("playing");
-}
-function speakKo(text,rate){
-  if(!window.speechSynthesis){toast("Bu cihazda sesli okuma yok");return;}
-  player.pause(); clearPlaying();
-  speechSynthesis.cancel();
-  var u=new SpeechSynthesisUtterance(text);
-  u.lang="ko-KR"; u.rate=rate||0.85;
-  var voices=speechSynthesis.getVoices();
-  for(var i=0;i<voices.length;i++){if(voices[i].lang&&voices[i].lang.indexOf("ko")===0){u.voice=voices[i];break;}}
-  speechSynthesis.speak(u);
-}
 function playBtnHtml(label){return '<button class="play-round" aria-label="'+(label||"Dinle")+'"><svg class="ic-play"><use href="#i-play"/></svg><svg class="ic ic-pause"><use href="#i-pause"/></svg><span class="eq"><i></i><i></i><i></i></span></button>';}
 function exampleRow(ex){
   var el=document.createElement("div"); el.className="example";
@@ -1486,7 +1617,7 @@ function chipRow(elId,items,getLabel,activeIdx,onPick){
     var b=document.createElement("button");
     b.className="chip"+(i===activeIdx?" active":"");
     b.textContent=getLabel(it);
-    b.addEventListener("click",function(){onPick(i);});
+    b.addEventListener("click",function(){stopAllAudio();onPick(i);});
     el.appendChild(b);
   });
 }
@@ -1538,7 +1669,7 @@ function renderWords(){
     b.innerHTML='<span class="w-ko ko">'+esc(w[0])+(w[3]?' <span class="w-polite ko">→ '+esc(w[3])+'</span>':'')+'</span>'+
       '<span class="w-pron">'+esc(w[3]?w[4]:w[1])+'</span><span class="w-tr">'+esc(w[2])+'</span>'+
       '<span class="w-play"><svg><use href="#i-play"/></svg>Dinle</span>';
-    b.addEventListener("click",function(){playSrc(w[5],null);});
+    b.addEventListener("click",function(){playSrc(w[5],this);});
     grid.appendChild(b);
   });
 }
@@ -1595,7 +1726,7 @@ function renderDialogue(){
     var b=document.createElement("button");
     b.className=i===dialogueIdx?"active":"";
     b.textContent=d[0];
-    b.addEventListener("click",function(){dialogueIdx=i;renderDialogue();});
+    b.addEventListener("click",function(){stopAllAudio();dialogueIdx=i;renderDialogue();});
     tabs.appendChild(b);
   });
   var d=DIALOGUES[dialogueIdx];
@@ -1611,12 +1742,6 @@ function renderDialogue(){
   });
 }
 renderDialogue();
-var shadowQueue=[], shadowRate=1;
-function playNextShadow(){
-  if(!shadowQueue.length)return;
-  playSrc(shadowQueue.shift(),null,shadowRate);
-}
-player.addEventListener("ended",function(){setTimeout(playNextShadow,450);});
 function shadowDialogue(rate){
   shadowQueue=DIALOGUES[dialogueIdx][2].map(function(l){return l[5];});
   shadowRate=rate;
@@ -1660,7 +1785,7 @@ function renderHangul(){
     b.className="pill"+(i===hangulGroupIdx?" active":"");
     b.style.setProperty("--c","#0b57c4");
     b.innerHTML='<span class="dot"></span>'+g[0];
-    b.addEventListener("click",function(){hangulGroupIdx=i;renderHangul();});
+    b.addEventListener("click",function(){stopAllAudio();hangulGroupIdx=i;renderHangul();});
     tabs.appendChild(b);
   });
   var group=HANGUL_GROUPS[hangulGroupIdx];
@@ -1675,7 +1800,7 @@ function renderHangul(){
       grid.querySelectorAll(".tile").forEach(function(x){x.classList.remove("active");});
       b.classList.add("active");
       if(group[1]==="cons")hangulDetailCons(v);else hangulDetailVowel(v);
-      playSrc(group[1]==="cons"?v[9]:v[8],null);
+      playSrc(group[1]==="cons"?v[9]:v[8],this);
     });
     grid.appendChild(b);
   });
@@ -1701,7 +1826,7 @@ function hbChips(elId,items,active,onPick,wide){
     var b=document.createElement("button");
     b.className="hb-chip ko"+(wide?" wide":"")+(it===active?" active":"");
     b.textContent=it===""?"Yok":it;
-    b.addEventListener("click",function(){onPick(it);});
+    b.addEventListener("click",function(){stopAllAudio();onPick(it);});
     el.appendChild(b);
   });
 }
